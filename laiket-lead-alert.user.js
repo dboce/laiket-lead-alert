@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         抖音来客·留资实时提醒（油猴版 / Tampermonkey）
 // @namespace    https://github.com/dboce/laiket-lead-alert
-// @version      1.0.0
+// @version      1.1.0
 // @description  抖音来客留资实时监控油猴脚本。自动扫描多账号留资线索，去重后推送钉钉通知。
 // @match        https://life.douyin.com/p/liteapp/leads_cs/chat/session*
 // @grant        GM_xmlhttpRequest
@@ -18,6 +18,12 @@
     'https://oapi.dingtalk.com/robot/send?access_token=YOUR_DINGTALK_ACCESS_TOKEN';
   const DEFAULT_DT_SECRET = 'YOUR_DINGTALK_SECRET';
 
+  // ===== 飞书机器人（Webhook，安装后请在面板「飞书」块填入）=====
+  const DEFAULT_FS_WEBHOOK = 'YOUR_FEISHU_WEBHOOK_URL';
+
+  // ===== 企业微信机器人（Webhook，安装后请在面板「企微」块填入）=====
+  const DEFAULT_WECOM_WEBHOOK = 'YOUR_WECOM_WEBHOOK_URL';
+
   // ===== 金山文档直连（可选二级去重；面板「金山文档」块填入 token 与文件 ID）=====
   const DEFAULT_KDOCS_TOKEN = 'YOUR_WPS_KDOCS_BEARER_TOKEN';
   const DEFAULT_KDOCS_ENDPOINT = 'https://mcp-center.wps.cn/skill_hub/api/v1/tool';
@@ -33,6 +39,12 @@
   function getDtSecret() {
     const v = (loadCfg().dtSecret || '').trim();
     return v || DEFAULT_DT_SECRET;
+  }
+  function getFsWebhook() {
+    return (loadCfg().fsWebhook || '').trim() || DEFAULT_FS_WEBHOOK;
+  }
+  function getWecomWebhook() {
+    return (loadCfg().wecomWebhook || '').trim() || DEFAULT_WECOM_WEBHOOK;
   }
 
   // ===== 账户配置（支持多账号循环巡检；内部 ID 由面板「扫描账号」自动发现）=====
@@ -876,14 +888,17 @@
     return '';
   }
 
-  // 非侵入：扫描当前已渲染（用户可见）的虚拟列表行，取 leadsTag 含「已留资」者
+  // 非侵入：扫描当前已渲染（用户可见）的虚拟列表行，取留资标记行
+  // 新 UI 标签：[class*=leadsTag]（旧） / adTag-AKm6mG（广告源） / nativeTag-qiQAR8（经营源）
   function scanVisibleDom() {
     const rows = [];
     const items = $$("[class*='conversationItem']");
     for (const it of items) {
-      if (!it.querySelector('img[src]')) continue; // 与 skill 一致：跳过畸形/表头行
-      const tag = it.querySelector("[class*=leadsTag]");
-      if (!tag || tag.textContent.indexOf('已留资') < 0) continue;
+      if (!it.querySelector('img[src]')) continue;
+      const tag = it.querySelector("[class*=leadsTag], [class*='adTag'], [class*='nativeTag']");
+      if (!tag) continue;
+      const tx = tag.textContent || '';
+      if (tx.indexOf('已留资') < 0 && !tx.match(/广告源|经营源/)) continue;
       const cn = it.querySelector("[class*=conversationName]");
       if (!cn) continue;
       const name = cleanNoise(cn.textContent || '').replace(/\s+/g, ' ').trim();
@@ -892,31 +907,6 @@
     return rows;
   }
 
-  // ---- 增强：多种选择器模式找「状态」下拉触发器 ----
-  function findStatusTrigger() {
-    // 模式 A：byted 组件 span 触发器（原逻辑）
-    let els = $$('span.byted-popper-trigger-click.byted-dropdown-trigger');
-    for (const e of els) {
-      if (e.textContent.trim() === '状态' && e.children.length < 3) return e;
-    }
-    // 模式 B：任意含「状态」文字的可点击元素（div/span）
-    els = $$('[class*=dropdown], [class*=filter], [class*=select]');
-    for (const e of els) {
-      if (e.textContent.trim() === '状态' && e.offsetParent !== null) return e;
-    }
-    // 模式 C：广搜——找页面中文字恰好是「状态」且看起来像筛选项的元素
-    els = $$('span, div');
-    for (const e of els) {
-      const t = e.textContent.trim();
-      if (t === '状态' && e.children.length <= 2 && e.offsetHeight > 0 && e.offsetWidth < 200) {
-        // 额外检查附近兄弟是否有「来源」「更多」等筛选标签
-        const parent = e.parentElement;
-        if (parent && /筛选|过滤|filter|状态|来源|更多/.test(parent.textContent)) return e;
-      }
-    }
-    log('⚠️ 未找到「状态」下拉触发器（尝试了 3 种选择器模式）');
-    return null;
-  }
 
   // ---- 增强：多种选择器模式下拉选项 ----
   function findOption(text) {
@@ -942,15 +932,15 @@
   }
 
   // 纯读取：当前已渲染的「已留资」行（不滚动、不改 scrollTop）。
-  // 与 skill 的 DOM_HARVEST_JS 对齐：每张行强制要求 img[src]（过滤畸形/表头行），
-  // 逐行校验 leadsTag 含「已留资」（即使筛选重渲染滞后也只收留资行）。
   function harvestTopDom() {
     const rows = [];
     const items = $$("[class*='conversationItem']");
     for (const it of items) {
-      if (!it.querySelector('img[src]')) continue; // 与 skill 一致：跳过无头像的畸形/表头行
-      const tag = it.querySelector("[class*=leadsTag]");
-      if (!tag || tag.textContent.indexOf('已留资') < 0) continue;
+      if (!it.querySelector('img[src]')) continue;
+      const tag = it.querySelector("[class*=leadsTag], [class*='adTag'], [class*='nativeTag']");
+      if (!tag) continue;
+      const tx = tag.textContent || '';
+      if (tx.indexOf('已留资') < 0 && !tx.match(/广告源|经营源/)) continue;
       const cn = it.querySelector("[class*=conversationName]");
       if (!cn) continue;
       const name = cleanNoise(cn.textContent || '').replace(/\s+/g, ' ').trim();
@@ -974,44 +964,158 @@
     }
     return false;
   }
-  function _clickStatusTrigger() {
-    const els = $$('*');
-    for (const el of els) {
-      const t = (el.textContent || '').trim();
-      if (t === '状态' && el.offsetParent !== null && el.children.length < 3) { el.click(); return true; }
+
+  // ---- 新 UI 筛选面板（byted-popover，实测 2026-09-04）----
+  // 关键结论（本页实测验证）：
+  //   * 筛选触发器：div[class*='trigger-'][data-log-name='筛选浮层入口']，外层 span.byted-popper-trigger；
+  //     未激活文字「筛选」/ class inactive-*，已激活文字「已筛选」/ class active-*。
+  //   * 该 popover 只响应受信任鼠标事件（opencli CDP 可开，el.click()/dispatchEvent 全无效，
+  //     键盘 Enter/Space/ArrowDown 也无效）。
+  //   * 唯一可靠的合成通道：直接调用触发器 React fiber 的 __reactProps$.onClick(fakeEvt)。
+  //     渲染有 1~2 秒延迟，需轮询等待 .conversation-filter-panel-popover 出现。
+  //   * 面板内的 checkbox / 按钮（重置、确定）用普通合成 click 即可生效。
+  //   * 页面刚打开时会话列表未渲染，触发器不存在 —— 需等待列表加载后再操作。
+  const FILTER_PANEL_SEL = '.conversation-filter-panel-popover';
+  function _filterTrigger() {
+    // 模式 A（新 UI）：data-log-name 精确锚点（data-log-name="筛选浮层入口"）
+    let el = $('div[class*=\'trigger-\'][data-log-name]');
+    if (el && /筛选|已筛选/.test((el.textContent || '').trim())) return el;
+    // 模式 A2：filterWrap 容器内找 trigger
+    for (const fw of $$('[class*=filterWrap]')) {
+      const t = (fw.textContent || '').trim();
+      if (fw.offsetHeight > 0 && (t === '筛选' || t === '已筛选')) {
+        const inner = fw.querySelector('div[class*=trigger-]');
+        if (inner) return inner;
+      }
+    }
+    // 模式 B（旧 UI）：byted 组件 span 触发器（文字"状态"）
+    for (const e of $$('span.byted-popper-trigger-click.byted-dropdown-trigger')) {
+      if ((e.textContent || '').trim() === '状态' && e.children.length < 3 && e.offsetParent !== null) return e;
+    }
+    // 模式 C：文字兜底（任意可见、唯一的"筛选"/"已筛选"/"状态"）
+    for (const e of $$('span, div, button')) {
+      const t = (e.textContent || '').trim();
+      if ((t === '筛选' || t === '已筛选' || t === '状态') && e.offsetHeight > 0 && e.offsetWidth < 200 && e.children.length <= 2) {
+        return e;
+      }
+    }
+    return null;
+  }
+  // 通过 React props 直接调用 onClick（绕过 popover 的 isTrusted 检查）
+  function _openFilterPanel() {
+    const trig = _filterTrigger();
+    if (!trig) return false;
+    const propsKey = Object.keys(trig).find((k) => k.indexOf('__reactProps$') === 0);
+    if (propsKey && typeof trig[propsKey].onClick === 'function') {
+      try {
+        trig[propsKey].onClick({
+          preventDefault: () => {}, stopPropagation: () => {}, persist: () => {},
+          isTrusted: true, target: trig, currentTarget: trig, clientX: 0, clientY: 0, type: 'click',
+        });
+        return true;
+      } catch (e) { /* fallthrough */ }
+    }
+    // 回退：普通点击（旧版本页面可能仍响应）
+    trig.click();
+    return true;
+  }
+  // 等待面板出现（React 渲染有 1~2 秒延迟）
+  async function _waitForPanel(timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 3000);
+    while (Date.now() < deadline) {
+      if ($(FILTER_PANEL_SEL)) return true;
+      await sleep(200);
     }
     return false;
   }
-  function _isCluedFilterActive() {
-    const h = $('.rc-virtual-list-holder-inner');
-    if (!h) return false;
-    const rows = $$("[class*='conversationItem']").filter((r) => r.querySelector('img[src]')).slice(0, 5);
-    if (!rows.length) return false;
-    let lead = 0;
-    for (const r of rows) {
-      const t = r.querySelector('[class*=leadsTag]');
-      if (t && (t.textContent || '').indexOf('已留资') >= 0) lead++;
+  // 等待筛选触发器出现（页面刚打开时会话列表未渲染，触发器不存在）
+  async function _waitForTrigger(timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 10000);
+    while (Date.now() < deadline) {
+      if (_filterTrigger()) return true;
+      await sleep(500);
     }
-    return lead >= Math.ceil(rows.length * 0.5);
+    return false;
+  }
+  // 在面板内点某文字的按钮（重置 / 确定）
+  function _clickPanelButton(text) {
+    const panel = $(FILTER_PANEL_SEL);
+    if (!panel) return false;
+    for (const b of panel.querySelectorAll('button')) {
+      if ((b.textContent || '').trim() === text) { b.click(); return true; }
+    }
+    return false;
+  }
+  // 在面板内勾选「已留资」checkbox（已勾选则跳过）
+  function _clickCluedCheckbox() {
+    const panel = $(FILTER_PANEL_SEL);
+    if (!panel) return false;
+    const labels = panel.querySelectorAll('.byted-checkbox');
+    for (const lbl of labels) {
+      if ((lbl.textContent || '').trim() !== '已留资') continue;
+      const input = lbl.querySelector('input[type=checkbox]');
+      if (input && !input.checked) { lbl.click(); return true; }
+      return true; // 已选中
+    }
+    return false;
+  }
+  // 「已留资」筛选是否已激活：触发器文字「已筛选」即已激活（panel 打开时以 checkbox 状态为准）
+  function _isCluedFilterActive() {
+    // 面板打开时：以 checkbox 状态为准
+    const panel = $(FILTER_PANEL_SEL);
+    if (panel) {
+      for (const lbl of panel.querySelectorAll('.byted-checkbox')) {
+        if ((lbl.textContent || '').trim() === '已留资') {
+          const input = lbl.querySelector('input[type=checkbox]');
+          return !!(input && input.checked);
+        }
+      }
+    }
+    // 面板未打开时：触发器文字「已筛选」= 已激活
+    const trig = _filterTrigger();
+    if (trig && (trig.textContent || '').trim() === '已筛选') return true;
+    return false;
   }
   async function applyCluedFilter() {
     if (_isCluedFilterActive()) return { clicked: false, active: true };
-    _clickStatusTrigger();
-    await sleep(500);
-    _clickByText('已留资');
-    await sleep(500);
+    // 等待触发器渲染（页面刚打开时列表可能还没出来）
+    if (!(await _waitForTrigger(8000))) {
+      log('⚠️ 筛选触发器未出现（会话列表可能未加载）');
+      return { clicked: false, active: false };
+    }
+    // 开面板（React onClick）→ 等渲染 → 勾选 → 确定
+    _openFilterPanel();
+    if (!(await _waitForPanel(3000))) {
+      log('⚠️ 筛选面板未能打开（React onClick 调用失败）');
+      return { clicked: false, active: false };
+    }
+    await sleep(300);
+    const checked = _clickCluedCheckbox();
+    if (!checked) {
+      // 回退旧 UI：文字点击
+      _clickByText('已留资');
+    }
+    await sleep(300);
+    _clickPanelButton('确定');
+    await sleep(800);
     return { clicked: true, active: true };
   }
   async function resetToAllFilter() {
-    _clickStatusTrigger();
+    // 新 UI：开面板（React onClick）→ 点「重置」→ 点「确定」
+    if (!_filterTrigger()) return;
+    // 已是未筛选状态则无需复位
+    if (((_filterTrigger() || {}).textContent || '').trim() !== '已筛选') return;
+    _openFilterPanel();
+    if (!(await _waitForPanel(3000))) return;
+    await sleep(300);
+    _clickPanelButton('重置');
+    await sleep(300);
+    _clickPanelButton('确定');
     await sleep(500);
-    if (!_clickByText('不限')) _clickByText('全部');
   }
 
-  // 深度扫描（手动按钮 + 自动巡检共用）：切到「已留资」筛选后读当前已渲染（顶部）的留资行，结束后复位「不限」。
-  // 用户反馈：会话列表按访客进入时间自动排序，筛选到「已留资」后顶部即是最新留资，无需滚动——
-  // 故只读取当时已渲染（顶部）的留资行即可，避免每轮巡检滚动页面干扰浏览。
-  // 这与 skill 的 Y方案等价（同样靠「已留资」筛选 + 读行），只是不再做 4 屏滚动收割。
+  // 深度扫描（手动按钮 + 自动巡检共用）：切到「已留资」筛选后读当前已渲染（顶部）的留资行，结束后复位。
+  // 新 UI：点击「筛选」→ 勾选「已留资」checkbox → 点「确定」 → 读行 → 再开筛选 → 「重置」→「确定」。
   async function deepScanDom() {
     try {
       setStatus('正在切换到「已留资」视图…', 'run');
@@ -1139,6 +1243,83 @@
       });
     } catch (e) {
       log('钉钉异常: ' + e.message);
+    }
+  }
+
+  // ===== 飞书推送（Webhook，富文本消息）=====
+  async function sendFeishu(acc, fresh) {
+    try {
+      const webhook = getFsWebhook();
+      if (!webhook || webhook === DEFAULT_FS_WEBHOOK) { log('飞书：未配置 Webhook，跳过'); return; }
+
+      const lines = fresh.map((f, i) => {
+        const label = f.isClueTime ? '留资时间' : '会话时间';
+        return (i + 1) + '. ' + f.name + (f.leadTime ? ' | ' + label + ':' + f.leadTime : '');
+      });
+
+      const nowStr = new Date().toLocaleString('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false,
+      }).replace(/\//g, '-');
+
+      const payload = JSON.stringify({
+        msg_type: 'interactive',
+        card: {
+          header: { title: { tag: 'plain_text', content: acc.name + ' - 新增留资 ' + fresh.length + ' 位' }, template: 'blue' },
+          elements: [
+            { tag: 'markdown', content: '**本轮新增留资 ' + fresh.length + ' 位客户：**\n' + lines.join('\n') + '\n\n⌚ 检测时间：' + nowStr },
+          ],
+        },
+      });
+
+      GM_xmlhttpRequest({
+        method: 'POST',
+        url: webhook,
+        data: payload,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        onload: (r) => log('飞书返回: ' + (r.responseText || '').slice(0, 120)),
+        onerror: (e) => log('飞书发送失败: ' + (e.error || '')),
+      });
+    } catch (e) {
+      log('飞书异常: ' + e.message);
+    }
+  }
+
+  // ===== 企业微信推送（Webhook，Markdown 消息）=====
+  async function sendWecom(acc, fresh) {
+    try {
+      const webhook = getWecomWebhook();
+      if (!webhook || webhook === DEFAULT_WECOM_WEBHOOK) { log('企微：未配置 Webhook，跳过'); return; }
+
+      const lines = fresh.map((f, i) => {
+        const label = f.isClueTime ? '留资时间' : '会话时间';
+        return (i + 1) + '. ' + f.name + (f.leadTime ? ' | ' + label + ':' + f.leadTime : '');
+      });
+
+      const nowStr = new Date().toLocaleString('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: false,
+      }).replace(/\//g, '-');
+
+      const content =
+        '> **' + acc.name + ' - 新增留资 ' + fresh.length + ' 位**\n>\n' +
+        lines.join('\n') +
+        '\n>\n> ⌚ 检测时间：' + nowStr;
+
+      const payload = JSON.stringify({ msgtype: 'markdown', markdown: { content } });
+
+      GM_xmlhttpRequest({
+        method: 'POST',
+        url: webhook,
+        data: payload,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        onload: (r) => log('企微返回: ' + (r.responseText || '').slice(0, 120)),
+        onerror: (e) => log('企微发送失败: ' + (e.error || '')),
+      });
+    } catch (e) {
+      log('企微异常: ' + e.message);
     }
   }
 
@@ -1787,8 +1968,13 @@
     }
     if (fresh.length) {
       saveSeen(acc, seen);
-      if (cfgGet('ding', true)) await sendDingtalk(acc, fresh);
-      log('✅ 新增 ' + fresh.length + ' 条留资');
+      // 并行推送所有已启用的通知通道
+      const notifies = [];
+      if (cfgGet('ding', true)) notifies.push(sendDingtalk(acc, fresh));
+      if (cfgGet('fs', true)) notifies.push(sendFeishu(acc, fresh));
+      if (cfgGet('wecom', true)) notifies.push(sendWecom(acc, fresh));
+      await Promise.allSettled(notifies);
+      log('✅ 新增 ' + fresh.length + ' 条留资（通知通道：' + (notifies.length ? notifies.length + '个' : '无') + '）');
       pushRecent(fresh);
       await appendFreshToWps(acc, fresh);
     } else {
@@ -2043,7 +2229,17 @@
       #laiket-panel .lk-block{margin:8px 0;padding:6px;border:1px dashed #e3e3e3;border-radius:6px;flex-shrink:0;}
       #laiket-panel .lk-block .lk-h{font-size:12px;color:#666;margin-bottom:4px;}
 
-      /* 配置区 Tab（钉钉 / 金山 切换） */
+      /* 机器人提醒分组（钉钉 / 飞书 / 企微） */
+      #laiket-panel .lk-bot-sec{margin:7px 0;padding:6px 7px;border:1px solid #ececec;border-radius:6px;background:#fafafa;flex-shrink:0;}
+      #laiket-panel .lk-bot-sec.off{opacity:.5;}
+      #laiket-panel .lk-bot-title{display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:#333;margin-bottom:5px;cursor:pointer;}
+      #laiket-panel .lk-bot-title input{cursor:pointer;}
+      #laiket-panel .lk-bot-sec input[type=text],#laiket-panel .lk-bot-sec input[type=password]{
+        width:100%;box-sizing:border-box;font-size:11px;padding:3px 5px;border:1px solid #ddd;border-radius:4px;margin-bottom:4px;}
+      #laiket-panel .lk-bot-secret{display:flex;gap:4px;align-items:center;margin-bottom:4px;}
+      #laiket-panel .lk-bot-secret input{margin-bottom:0;}
+
+      /* 配置区 Tab（监控账号 / 机器人提醒 / 金山 切换） */
       #laiket-panel .lk-cfg-tabs{display:flex;border-bottom:1px solid #eee;margin:6px 0;flex-shrink:0;}
       #laiket-panel .lk-cfg-tab{flex:1;text-align:center;padding:4px 0;font-size:12px;cursor:pointer;color:#888;
         border-bottom:2px solid transparent;transition:all .2s;}
@@ -2092,7 +2288,7 @@
         <!-- 配置区 Tab：监控账号 / 钉钉 / 金山 -->
         <div class="lk-cfg-tabs">
           <div class="lk-cfg-tab active" data-cfg="acc">监控账号</div>
-          <div class="lk-cfg-tab" data-cfg="ding">钉钉机器人</div>
+          <div class="lk-cfg-tab" data-cfg="bot">机器人提醒</div>
           <div class="lk-cfg-tab" data-cfg="wps">金山文档</div>
         </div>
           <div class="lk-cfg-pane active" id="cfg-pane-acc">
@@ -2111,21 +2307,28 @@
             <div id="lk-monitored-list" style="display:flex;flex-direction:column;gap:3px;max-height:120px;overflow:auto;padding:4px 0;"></div>
           </div>
         </div>
-        <div class="lk-cfg-pane" id="cfg-pane-ding">
-          <div class="lk-block">
-            <div class="lk-h">Webhook 地址（含 access_token）</div>
-            <input type="text" id="lk-wh" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." style="width:100%;box-sizing:border-box;">
-          </div>
-          <div class="lk-block">
-            <div class="lk-h">加签 Secret（留空则不签名）</div>
-            <div style="display:flex;gap:4px;align-items:center;">
-              <input type="password" id="lk-secret" placeholder="SEC..." style="flex:1;min-width:0;">
+        <div class="lk-cfg-pane" id="cfg-pane-bot">
+          <!-- 钉钉 -->
+          <div class="lk-bot-sec" id="lk-sec-ding">
+            <label class="lk-bot-title"><input type="checkbox" id="lk-ding" checked> 钉钉机器人</label>
+            <input type="text" id="lk-wh" placeholder="Webhook（含 access_token）">
+            <div class="lk-bot-secret">
+              <input type="password" id="lk-secret" placeholder="加签 Secret（选填，留空不签名）">
               <button id="lk-show" title="显示/隐藏 Secret">👁</button>
             </div>
+            <button id="lk-test" style="font-size:11px;padding:2px 8px;cursor:pointer;">测试钉钉</button>
           </div>
-          <div class="lk-row">
-            <label><input type="checkbox" id="lk-ding" checked> 启用推送</label>
-            <button id="lk-test" title="发送一条测试消息验证配置">测试推送</button>
+          <!-- 飞书 -->
+          <div class="lk-bot-sec" id="lk-sec-fs">
+            <label class="lk-bot-title"><input type="checkbox" id="lk-fs" checked> 飞书机器人</label>
+            <input type="text" id="lk-fs-wh" placeholder="Webhook 地址">
+            <button id="lk-fs-test" style="font-size:11px;padding:2px 8px;cursor:pointer;">测试飞书</button>
+          </div>
+          <!-- 企微 -->
+          <div class="lk-bot-sec" id="lk-sec-wecom">
+            <label class="lk-bot-title"><input type="checkbox" id="lk-wecom" checked> 企微机器人</label>
+            <input type="text" id="lk-wecom-wh" placeholder="Webhook 地址">
+            <button id="lk-wecom-test" style="font-size:11px;padding:2px 8px;cursor:pointer;">测试企微</button>
           </div>
         </div>
         <div class="lk-cfg-pane" id="cfg-pane-wps">
@@ -2206,7 +2409,7 @@
       });
     });
 
-    // 配置区 Tab 切换（钉钉 / 金山）
+    // 配置区 Tab 切换（监控账号 / 机器人提醒 / 金山）
     $$('.lk-cfg-tab').forEach((tab) => {
       tab.addEventListener('click', () => {
         const target = tab.getAttribute('data-cfg');
@@ -2219,10 +2422,14 @@
     const enable = $('#lk-enable');
     const poll = $('#lk-poll');
     const ding = $('#lk-ding');
+    const fs = $('#lk-fs');
+    const wecom = $('#lk-wecom');
     const autorefresh = $('#lk-autorefresh');
     const deepAuto = $('#lk-deep-auto');
     const wh = $('#lk-wh');
     const secret = $('#lk-secret');
+    const fsWh = $('#lk-fs-wh');
+    const wecomWh = $('#lk-wecom-wh');
     const wps = $('#lk-wps');
     const wpsToken = $('#lk-wps-token');
     const wpsFileId = $('#lk-wps-fileid');
@@ -2231,10 +2438,14 @@
     enable.checked = cfgGet('enabled', true) !== false;
     poll.value = cfgGet('pollMin', DEFAULT_POLL_MIN);
     ding.checked = cfgGet('ding', true) !== false;
+    fs.checked = cfgGet('fs', true) !== false;
+    wecom.checked = cfgGet('wecom', true) !== false;
     autorefresh.checked = cfgGet('autorefresh', false);
     deepAuto.checked = cfgGet('deepInAuto', true) !== false;
     wh.value = getDtWebhook();
     secret.value = getDtSecret();
+    fsWh.value = getFsWebhook();
+    wecomWh.value = getWecomWebhook();
     wps.checked = kdocsEnabled();
     wpsToken.value = getKdocsToken();
     wpsFileId.value = getKdocsFileId();
@@ -2244,10 +2455,14 @@
         enabled: enable.checked,
         pollMin: Math.max(1, parseInt(poll.value, 10) || DEFAULT_POLL_MIN),
         ding: ding.checked,
+        fs: fs.checked,
+        wecom: wecom.checked,
         autorefresh: autorefresh.checked,
         deepInAuto: deepAuto.checked,
         dtWebhook: wh.value.trim(),
         dtSecret: secret.value.trim(),
+        fsWebhook: fsWh.value.trim(),
+        wecomWebhook: wecomWh.value.trim(),
         wpsEnabled: wps.checked,
         kdocsToken: wpsToken.value.trim(),
         kdocsFileId: wpsFileId.value.trim(),
@@ -2271,6 +2486,8 @@
     });
     wh.addEventListener('change', persist);
     secret.addEventListener('change', persist);
+    fsWh.addEventListener('change', persist);
+    wecomWh.addEventListener('change', persist);
 
     $('#lk-show').addEventListener('click', () => {
       secret.type = secret.type === 'password' ? 'text' : 'password';
@@ -2281,9 +2498,38 @@
       await sendDingtalk(acc || { name: '(测试)' }, [
         { name: '测试客户·张三', leadTime: '', avatar: '', early: false, isClueTime: false },
       ]);
-      log('已发送测试推送，请到钉钉群确认是否收到');
+      log('已发送钉钉测试推送，请到群确认');
       setStatus('测试推送已发送', 'ok');
     });
+    $('#lk-fs-test').addEventListener('click', async () => {
+      persist();
+      setStatus('飞书测试推送中…', 'run');
+      await sendFeishu(acc || { name: '(测试)' }, [
+        { name: '测试客户·张三', leadTime: '', avatar: '', early: false, isClueTime: false },
+      ]);
+      log('已发送飞书测试推送，请到群确认');
+      setStatus('飞书测试推送已发送', 'ok');
+    });
+    $('#lk-wecom-test').addEventListener('click', async () => {
+      persist();
+      setStatus('企微测试推送中…', 'run');
+      await sendWecom(acc || { name: '(测试)' }, [
+        { name: '测试客户·张三', leadTime: '', avatar: '', early: false, isClueTime: false },
+      ]);
+      log('已发送企微测试推送，请到群确认');
+      setStatus('企微测试推送已发送', 'ok');
+    });
+
+    // 机器人分组置灰联动：开关关闭 → 整块半透明
+    const syncBotSecStyle = () => {
+      $('#lk-sec-ding').classList.toggle('off', !ding.checked);
+      $('#lk-sec-fs').classList.toggle('off', !fs.checked);
+      $('#lk-sec-wecom').classList.toggle('off', !wecom.checked);
+    };
+    ding.addEventListener('change', () => { persist(); syncBotSecStyle(); });
+    fs.addEventListener('change', () => { persist(); syncBotSecStyle(); });
+    wecom.addEventListener('change', () => { persist(); syncBotSecStyle(); });
+    syncBotSecStyle();
 
     // 金山文档绑定
     wps.addEventListener('change', () => {
